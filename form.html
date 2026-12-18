@@ -24,7 +24,19 @@ else{
     const db=getFirestore(initializeApp(firebaseConfig));
     const snap=await getDoc(doc(db,'forms',id));
     if(!snap.exists()) msg('Bu form bulunamadı veya paylaşıma kapalı.');
-    else{const f=snap.data();document.title=f.title||'Form';renderSolver(app,f)}
+    else{
+      const f=snap.data();document.title=f.title||'Form';
+      // Soru resimlerini çek; okunamayan resim atlanır, form yine açılır.
+      const qs=Array.isArray(f.qs)?f.qs:[];
+      const ids=[...new Set(qs.map(q=>q&&q.img).filter(x=>typeof x==='string'&&x.trim()))];
+      const imgs={};
+      await Promise.all(ids.map(iid=>
+        getDoc(doc(db,'forms',id,'images',iid))
+          .then(s=>{if(s.exists()&&typeof s.data().data==='string')imgs[iid]=s.data().data})
+          .catch(()=>null)
+      ));
+      renderSolver(app,f,imgs);
+    }
   }catch(e){msg('Bu form bulunamadı veya paylaşıma kapalı.')}
 }
 </script>

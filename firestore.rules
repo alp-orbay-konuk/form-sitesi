@@ -12,6 +12,24 @@ service cloud.firestore {
       allow update: if request.auth != null && resource.data.owner == request.auth.uid
                     && request.resource.data.owner == request.auth.uid;
       allow delete: if request.auth != null && resource.data.owner == request.auth.uid;
+
+      // Formun resimleri (alt koleksiyon).
+      match /images/{imgId} {
+        // Resmi formun sahibi veya formu paylaşılan herkes okuyabilir.
+        // Liste izni yok: resimler toplu listelenemez, sadece tek tek okunur.
+        allow get: if (request.auth != null && resource.data.owner == request.auth.uid)
+                   || get(/databases/$(database)/documents/forms/$(formId)).data.shared == true;
+        // Resim yazma/güncelleme yok: sadece oluşturma ve silme izinli.
+        // Oluşturma: sadece formun sahibi, belirli alanlarla ve 1 MB altında.
+        allow create: if request.auth != null
+                      && request.resource.data.owner == request.auth.uid
+                      && get(/databases/$(database)/documents/forms/$(formId)).data.owner == request.auth.uid
+                      && request.resource.data.keys().hasOnly(['owner', 'data'])
+                      && request.resource.data.data is string
+                      && request.resource.data.data.size() < 1000000;
+        // Silme: sadece resmin sahibi. Olmayan resmi silmek de serbest (form silinirken takılmasın diye).
+        allow delete: if request.auth != null && (resource == null || resource.data.owner == request.auth.uid);
+      }
     }
   }
 }

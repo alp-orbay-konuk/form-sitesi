@@ -37,7 +37,7 @@
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, getDocs, query, where } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, getDoc, getDocs, query, where, writeBatch } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import { firebaseConfig } from "./config.js";
 import { renderSolver, esc } from "./solver.js";
 
@@ -50,8 +50,10 @@ const fb=initializeApp(firebaseConfig), auth=getAuth(fb), db=getFirestore(fb);
 
 const uid8=()=>Math.random().toString(36).slice(2,9);
 const blank=()=>({title:'Adsız form',desc:'Her soruyu cevapla.',accent:'#4f46e5',okMsg:'Doğru!',badMsg:'Yanlış!',
-  qs:[{id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:''}]});
+  qs:[{id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:'',img:'',imgUrl:''}]});
 let user=null, S=blank(), curId=null, dirty=false, mode='lib', LIB=[], loading=false;
+let saving=false, editSeq=0; // saving: kayıt sürüyor; editSeq: her değişiklikte artar
+let IMG={}, savedImgs=[]; // IMG: resim kimliği → data URL önbelleği; savedImgs: şu an düzenlenen formun Firestore'da kayıtlı resimleri
 const status=t=>{$('st').textContent=t||''};
 const linkOf=id=>new URL('form.html?id='+id,location.href).href;
 const pick=s=>({title:s.title||'Adsız form',desc:s.desc||'',accent:s.accent||'#4f46e5',okMsg:s.okMsg||'Doğru!',badMsg:s.badMsg||'Yanlış!',qs:s.qs||[]});
@@ -65,8 +67,8 @@ function guard(b){
 
 /* ---------- Giriş ---------- */
 onAuthStateChanged(auth,u=>{
-  user=u;$('boot').hidden=true;$('login').hidden=!!u;$('panel').hidden=!u;
-  if(u){mode='lib';S=blank();curId=null;dirty=false;loadLib()}
+  user=u;if(!u)IMG={};$('boot').hidden=true;$('login').hidden=!!u;$('panel').hidden=!u;
+  if(u){mode='lib';S=blank();curId=null;dirty=false;savedImgs=[];loadLib()}
 });
 $('bLogin').onclick=async()=>{
   $('lm').textContent='Giriş yapılıyor…';
@@ -74,7 +76,11 @@ $('bLogin').onclick=async()=>{
   catch(e){$('lm').textContent='E-posta veya şifre hatalı.'}
 };
 $('pw').onkeydown=e=>{if(e.key==='Enter')$('bLogin').click()};
-$('bOut').onclick=()=>signOut(auth);
+$('bOut').onclick=()=>{
+  if(saving){status('Kaydediliyor, biraz bekle.');return}
+  IMG={}; // başka kullanıcı girerse resimler kalmasın
+  signOut(auth);
+};
 
 /* ---------- Formlarım ---------- */
 async function loadLib(){
@@ -102,9 +108,13 @@ $('app').addEventListener('click',async e=>{
   if(mode!=='lib')return;
   const b=e.target.closest('[data-l]');if(!b)return;
   const j=+b.closest('[data-j]').dataset.j,f=LIB[j],a=b.dataset.l;
+  if((a==='edit'||a==='del'||a==='share')&&saving){status('Kaydediliyor, biraz bekle.');return}
   if(a==='edit'){
     if(!guard(b))return;
-    S=pick(JSON.parse(JSON.stringify(f)));curId=f.id;dirty=false;mode='edit';status('');render();scrollTo(0,0);
+    S=pick(JSON.parse(JSON.stringify(f)));curId=f.id;dirty=false;mode='edit';status('');
+    savedImgs=Array.isArray(f.imgs)?[...f.imgs]:[];
+    render();scrollTo(0,0);
+    loadImgs(f.id); // resimler sonradan gelir, formu açmayı engellemez
   }else if(a==='share'){
     try{
       await updateDoc(doc(db,'forms',f.id),{shared:!f.shared});
@@ -117,14 +127,87 @@ $('app').addEventListener('click',async e=>{
   }else if(a==='del'){
     if(!b.dataset.s){b.dataset.s=1;b.textContent='Emin misin? Tekrar tıkla';return}
     try{
-      await deleteDoc(doc(db,'forms',f.id));
-      LIB.splice(j,1);if(curId===f.id){curId=null;dirty=true}
+      // Form ve resim belgeleri birlikte silinir.
+      const bt=writeBatch(db);
+      (Array.isArray(f.imgs)?f.imgs:[]).forEach(id=>bt.delete(doc(db,'forms',f.id,'images',id)));
+      bt.delete(doc(db,'forms',f.id));
+      await bt.commit();
+      LIB.splice(j,1);if(curId===f.id){curId=null;dirty=true;savedImgs=[]}
       status('Form silindi.');render();
     }catch(x){status('Silinemedi ('+x.code+').')}
   }
 });
 
 /* ---------- Düzenleyici ---------- */
+// Resim kaynağı: önce cihazdan seçilen (IMG), yoksa https link.
+function srcOf(q){
+  const d=q.img&&Object.prototype.hasOwnProperty.call(IMG,q.img)?IMG[q.img]:'';
+  if(typeof d==='string'&&d.startsWith('data:image/'))return d;
+  const u=String(q.imgUrl||'').trim();
+  return /^https:\/\//i.test(u)?u:'';
+}
+const boxHtml=(q,i)=>{
+  const src=srcOf(q);
+  return (src?`<img class="thumb" src="${esc(src)}" alt="Soru ${i+1} resmi" referrerpolicy="no-referrer">`:'')
+    +(/^http:\/\//i.test(String(q.imgUrl||'').trim())?'<p class="imgwarn">Link https:// ile başlamalı.</p>':'');
+};
+const btnsHtml=q=>{
+  const has=!!(q.img||String(q.imgUrl||'').trim());
+  return `<button data-act="img-pick">${has?'Resmi değiştir':'Resim ekle'}</button>${has?'<button data-act="img-del">Resmi kaldır</button>':''}`;
+};
+// Kartın resim bölümünü yerinde günceller (odak kaybolmasın diye tüm sayfa çizilmez).
+function updImg(c){
+  const q=S.qs[+c.dataset.i];if(!q)return;
+  c.querySelector('.imgbox').innerHTML=boxHtml(q,+c.dataset.i);
+  c.querySelector('.imgbtns').innerHTML=btnsHtml(q);
+}
+// Yüklenemeyen önizlemeyi gizle, uyarı göster (app başına bir kez eklenir).
+$('app').addEventListener('error',e=>{
+  const t=e.target;
+  if(mode!=='edit'||!t||!t.classList||!t.classList.contains('thumb'))return;
+  t.hidden=true;
+  const w=document.createElement('p');w.className='imgwarn';
+  w.textContent='Resim yüklenemedi. Linki kontrol et ya da resmi cihazından seç.';
+  t.insertAdjacentElement('afterend',w);
+},true);
+// Düzenle açılınca kayıtlı resimleri tek tek okur.
+async function loadImgs(fid){
+  const need=[...new Set(S.qs.map(q=>q.img).filter(id=>id&&!Object.prototype.hasOwnProperty.call(IMG,id)))];
+  if(!need.length)return;
+  status('Resimler yükleniyor…');
+  let fail=0;
+  await Promise.all(need.map(id=>getDoc(doc(db,'forms',fid,'images',id)).then(sn=>{
+    const d=sn.exists()?sn.data().data:null;
+    if(typeof d==='string'&&d.startsWith('data:image/'))IMG[id]=d;else fail++;
+  }).catch(()=>{fail++})));
+  if(curId!==fid)return; // bu arada başka forma geçildi
+  status(fail?'Bazı resimler yüklenemedi.':(dirty?'Kaydedilmemiş değişiklikler var.':''));
+  if(mode==='edit')$('app').querySelectorAll('[data-i]').forEach(updImg); // yazarken odak kaybolmasın
+  else if(mode==='play')render();
+}
+// Resmi küçültür: en uzun kenar sınırlı, JPEG. Çok büyükse null; açılamazsa hata verir.
+async function shrink(file){
+  let src,w,h,done=()=>{};
+  try{const bm=await createImageBitmap(file);src=bm;w=bm.width;h=bm.height;done=()=>{if(bm.close)bm.close()}}
+  catch(_){
+    const u=URL.createObjectURL(file),im=new Image();
+    try{await new Promise((ok,no)=>{im.onload=ok;im.onerror=()=>no(new Error('açılamadı'));im.src=u})}
+    finally{URL.revokeObjectURL(u)}
+    src=im;w=im.naturalWidth;h=im.naturalHeight;
+  }
+  try{
+    if(!w||!h)throw new Error('açılamadı');
+    for(const [mx,qa] of [[1000,.7],[800,.6],[640,.5],[480,.5]]){
+      const k=Math.min(1,mx/Math.max(w,h)),cv=document.createElement('canvas');
+      cv.width=Math.max(1,Math.round(w*k));cv.height=Math.max(1,Math.round(h*k));
+      const cx=cv.getContext('2d');cx.fillStyle='#fff';cx.fillRect(0,0,cv.width,cv.height); // saydam PNG için beyaz zemin
+      cx.drawImage(src,0,0,cv.width,cv.height);
+      const url=cv.toDataURL('image/jpeg',qa);
+      if(url.length<=900000)return url;
+    }
+    return null;
+  }finally{done()}
+}
 function editView(){
   let h=`<div class="card head"><input type="text" class="t" data-f="title" value="${esc(S.title)}" aria-label="Form başlığı">
   <label class="lb">Form açıklaması</label><textarea rows="2" data-f="desc">${esc(S.desc)}</textarea>
@@ -134,6 +217,10 @@ function editView(){
   if(!S.qs.length)h+='<div class="empty">Henüz soru yok. Aşağıdan ilk soruyu ekle.</div>';
   S.qs.forEach((q,i)=>{
     h+=`<div class="card" data-i="${i}"><label class="lb">Soru ${i+1}</label>
+    <div class="imgbox">${boxHtml(q,i)}</div>
+    <div class="imgrow"><span class="imgbtns" style="display:contents">${btnsHtml(q)}</span><input type="file" accept="image/*" hidden aria-label="Soru ${i+1} için resim seç"></div>
+    <div class="imgrow"><input type="text" data-k="imgUrl" value="${esc(q.imgUrl||'')}" placeholder="veya resim linki yapıştır (https://...)" aria-label="Soru ${i+1} resim linki"></div>
+    <p class="sc" style="font-size:.8rem;margin:2px 0 0">Cihazdan seçilen resim linkten önce gelir.</p>
     <textarea rows="2" data-k="text" placeholder="Soru veya problem metni (ör. Ahmet’in problemi var mı?)">${esc(q.text)}</textarea>
     <div class="row"><div><label class="lb">1. buton yazısı</label><input type="text" data-k="yes" value="${esc(q.yes)}"></div>
     <div><label class="lb">2. buton yazısı</label><input type="text" data-k="no" value="${esc(q.no)}"></div></div>
@@ -145,7 +232,7 @@ function editView(){
   });
   return h+'<button class="pri" data-act="add" style="width:100%;padding:12px">Soru ekle</button>';
 }
-function changed(){if(!dirty){dirty=true;status('Kaydedilmemiş değişiklikler var.')}}
+function changed(){editSeq++;if(!dirty){dirty=true;status('Kaydedilmemiş değişiklikler var.')}}
 $('app').addEventListener('input',e=>{
   if(mode!=='edit')return;
   const t=e.target,f=t.dataset.f,k=t.dataset.k;
@@ -153,6 +240,7 @@ $('app').addEventListener('input',e=>{
   else if(k){
     const c=t.closest('[data-i]');S.qs[+c.dataset.i][k]=t.value;
     if(k==='yes'||k==='no'){const bs=c.querySelectorAll('.seg button');bs[k==='yes'?0:1].textContent=t.value||(k==='yes'?'1. buton':'2. buton')}
+    if(k==='imgUrl'){clearTimeout(c._t);c._t=setTimeout(()=>updImg(c),600)} // yazma bitince önizlemeyi güncelle
   }else return;
   changed();
 });
@@ -160,7 +248,9 @@ $('app').addEventListener('click',e=>{
   if(mode!=='edit')return;
   const b=e.target.closest('[data-act]');if(!b||b.disabled)return;
   const c=b.closest('[data-i]'),i=c?+c.dataset.i:-1,act=b.dataset.act,v=b.dataset.v;
-  if(act==='add')S.qs.push({id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:''});
+  if(act==='img-pick'){c.querySelector('input[type=file]').click();return}
+  else if(act==='img-del'){S.qs[i].img='';S.qs[i].imgUrl=''}
+  else if(act==='add')S.qs.push({id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:'',img:'',imgUrl:''});
   else if(act==='c')S.qs[i].correct=v;
   else if(act==='del')S.qs.splice(i,1);
   else if(act==='dup')S.qs.splice(i+1,0,Object.assign({},S.qs[i],{id:uid8()}));
@@ -169,27 +259,89 @@ $('app').addEventListener('click',e=>{
   else return;
   changed();render();
 });
+// Cihazdan resim seçilince küçült ve soruya ekle.
+$('app').addEventListener('change',async e=>{
+  const t=e.target;
+  if(mode!=='edit'||!t.matches||!t.matches('input[type=file]'))return;
+  const c=t.closest('[data-i]'),q=c&&S.qs[+c.dataset.i],file=t.files&&t.files[0];
+  t.value=''; // aynı dosya tekrar seçilebilsin
+  if(!q||!file)return;
+  status('Resim hazırlanıyor…');
+  let url;
+  try{url=await shrink(file)}catch(x){status('Bu resim açılamadı. JPG veya PNG bir resim dene.');return}
+  if(!url){status('Resim çok büyük, daha küçük bir resim seç.');return}
+  if(!S.qs.includes(q))return; // bu arada soru silindi
+  const id=uid8();IMG[id]=url;q.img=id;
+  changed();render();status('Resim eklendi. Kaydet’e basmayı unutma.');
+});
 
 /* ---------- Kaydet ---------- */
+const usedImgs=()=>[...new Set(S.qs.map(q=>q.img).filter(Boolean))];
 $('bSv').onclick=async()=>{
   if(!S.qs.length){status('Önce en az bir soru ekle.');return}
-  const ref=curId?doc(db,'forms',curId):doc(collection(db,'forms'));
-  const prev=LIB.find(f=>f.id===ref.id);
-  const data={...pick(S),owner:user.uid,shared:prev?!!prev.shared:false,updatedAt:Date.now()};
-  status('Kaydediliyor…');
-  try{
-    await setDoc(ref,data);
-    curId=ref.id;dirty=false;
-    if(prev)Object.assign(prev,data);else LIB.unshift({id:ref.id,...data});
-    status('Kaydedildi. Formlarım’da paylaşabilirsin.');
-  }catch(e){status('Kaydedilemedi ('+e.code+'). İnternet bağlantını ve Firestore kurallarını kontrol et.')}
+  if(!user){status('Oturum kapanmış. Tekrar giriş yap.');return}
+  const btn=$('bSv');if(btn.disabled)return;
+  btn.disabled=true;saving=true; // çift tıklama olmasın
+  try{await saveForm()}finally{btn.disabled=false;saving=false}
 };
+async function saveForm(){
+  const seq=editSeq,startId=curId,mySaved=savedImgs;
+  let sv=[...mySaved]; // kayıtlı resimlerin yerel kopyası
+  const ref=curId?doc(db,'forms',curId):doc(collection(db,'forms'));
+  const still=()=>(curId===startId||curId===ref.id)&&savedImgs===mySaved; // hâlâ aynı form mu düzenleniyor
+  const prev=LIB.find(f=>f.id===ref.id);
+  let used=usedImgs(),note='';
+  // Önbellekte olmayan yeni resim olmamalı; varsa sorudan çıkar.
+  const miss=used.filter(id=>!sv.includes(id)&&!Object.prototype.hasOwnProperty.call(IMG,id));
+  if(miss.length){S.qs.forEach(q=>{if(miss.includes(q.img))q.img=''});used=usedImgs();note=' Bulunamayan resimler sorulardan çıkarıldı.'}
+  const toUpload=used.filter(id=>!sv.includes(id));
+  const toDelete=sv.filter(id=>!used.includes(id));
+  const data={...JSON.parse(JSON.stringify(pick(S))),imgs:used,owner:user.uid,shared:prev?!!prev.shared:false,updatedAt:Date.now()};
+  status('Kaydediliyor…');
+  try{await setDoc(ref,data)}
+  catch(e){status('Kaydedilemedi ('+e.code+'). İnternet bağlantını ve Firestore kurallarını kontrol et.');return}
+  if(still())curId=ref.id;
+  // Resimler form belgesinden sonra, tek tek yazılır (kurallar form belgesini ister).
+  let err=null;
+  for(let n=0;n<toUpload.length;n++){
+    status('Resimler kaydediliyor ('+(n+1)+'/'+toUpload.length+')…');
+    const id=toUpload[n];
+    try{await setDoc(doc(db,'forms',ref.id,'images',id),{owner:user.uid,data:IMG[id]});sv.push(id)}
+    catch(e){err=e;console.warn('Resim yazılamadı',id,e);break}
+  }
+  // Kullanılmayan eski resimler silinir.
+  for(const id of toDelete){
+    try{await deleteDoc(doc(db,'forms',ref.id,'images',id));sv=sv.filter(x=>x!==id)}
+    catch(e){console.warn('Resim silinemedi',id,e)}
+  }
+  // Form belgesindeki liste, gerçekten kayıtlı resimlerle aynı olsun (silme/yazma hatası olduysa).
+  const same=sv.length===used.length&&used.every(id=>sv.includes(id));
+  if(!same){
+    try{await updateDoc(ref,{imgs:[...sv]})}catch(e){console.warn('Resim listesi güncellenemedi',e)}
+  }
+  data.imgs=[...sv];
+  const copy=JSON.parse(JSON.stringify(data)); // LIB, düzenlenen S.qs ile aynı diziyi paylaşmasın
+  if(prev)Object.assign(prev,copy);else LIB.unshift({id:ref.id,...copy});
+  if(!still())return; // bu arada başka forma geçildi: ekran durumuna dokunma
+  savedImgs=sv;
+  if(err){
+    dirty=true;
+    status('Form kaydedildi ama bazı resimler kaydedilemedi ('+err.code+'). Tekrar Kaydet’e bas.'+(err.code==='permission-denied'?' Firebase kurallarını güncellediğinden emin ol.':'')+note);
+  }else if(editSeq!==seq){
+    dirty=true; // kayıt sırasında yeni değişiklik yapıldı
+    status('Kaydedildi, ama kayıt sırasında yaptığın değişiklikler için tekrar Kaydet’e bas.'+note);
+  }else{
+    dirty=false;
+    status('Kaydedildi. Formlarım’da paylaşabilirsin.'+note);
+  }
+  if(note)render();
+}
 
 /* ---------- Sekmeler ---------- */
 $('tL').onclick=()=>{mode='lib';render()};
 $('tE').onclick=()=>{mode='edit';render()};
 $('tP').onclick=()=>{mode='play';render()};
-$('bNw').onclick=()=>{if(!guard($('bNw')))return;S=blank();curId=null;dirty=false;mode='edit';status('');render()};
+$('bNw').onclick=()=>{if(saving){status('Kaydediliyor, biraz bekle.');return}if(!guard($('bNw')))return;S=blank();curId=null;dirty=false;savedImgs=[];mode='edit';status('');render()};
 
 function render(){
   for(const [t,m] of [['tL','lib'],['tE','edit'],['tP','play']])$(t).classList.toggle('on',mode===m);
@@ -198,7 +350,7 @@ function render(){
   const app=$('app');app.onclick=null;
   if(mode==='lib')app.innerHTML=libView();
   else if(mode==='edit')app.innerHTML=editView();
-  else renderSolver(app,pick(S));
+  else renderSolver(app,pick(S),IMG);
 }
 </script>
 </body>
