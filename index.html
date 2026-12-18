@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Form Paneli</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <div id="boot" class="empty">Yükleniyor…</div>
+
+  <div id="login" class="card head" hidden>
+    <div class="t">Form Paneli</div>
+    <p class="sc">Formlarını oluşturmak ve düzenlemek için giriş yap.</p>
+    <label class="lb" for="em">E-posta</label><input type="email" id="em" autocomplete="username">
+    <label class="lb" for="pw">Şifre</label><input type="password" id="pw" autocomplete="current-password">
+    <div class="acts"><button class="pri" id="bLogin">Giriş yap</button></div>
+    <p class="sc" id="lm"></p>
+  </div>
+
+  <div id="panel" hidden>
+    <div class="bar">
+      <button class="tab" id="tL">Formlarım</button>
+      <button class="tab" id="tE">Düzenle</button>
+      <button class="tab" id="tP">Önizle</button>
+      <span class="sp"></span>
+      <button id="bNw">Yeni form</button>
+      <button class="pri" id="bSv">Kaydet</button>
+      <button id="bOut">Çıkış</button>
+    </div>
+    <p class="sc" id="st"></p>
+    <div id="app"></div>
+  </div>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, getDocs, query, where } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { firebaseConfig } from "./config.js";
+import { renderSolver, esc } from "./solver.js";
+
+const $=id=>document.getElementById(id);
+if(firebaseConfig.apiKey==='BURAYA'){
+  $('boot').textContent='Kurulum eksik: config.js dosyasına Firebase ayarlarını yapıştırman gerekiyor.';
+  throw new Error('config.js doldurulmamış');
+}
+const fb=initializeApp(firebaseConfig), auth=getAuth(fb), db=getFirestore(fb);
+
+const uid8=()=>Math.random().toString(36).slice(2,9);
+const blank=()=>({title:'Adsız form',desc:'Her soruyu cevapla.',accent:'#4f46e5',okMsg:'Doğru!',badMsg:'Yanlış!',
+  qs:[{id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:''}]});
+let user=null, S=blank(), curId=null, dirty=false, mode='lib', LIB=[], loading=false;
+const status=t=>{$('st').textContent=t||''};
+const linkOf=id=>new URL('form.html?id='+id,location.href).href;
+const pick=s=>({title:s.title||'Adsız form',desc:s.desc||'',accent:s.accent||'#4f46e5',okMsg:s.okMsg||'Doğru!',badMsg:s.badMsg||'Yanlış!',qs:s.qs||[]});
+
+// Kaydedilmemiş değişiklik varsa ikinci tıklamayı ister.
+function guard(b){
+  if(!dirty||b.dataset.s){delete b.dataset.s;return true}
+  b.dataset.s=1;status('Düzenlediğin formda kaydedilmemiş değişiklik var. Yine de devam etmek için tekrar tıkla.');
+  setTimeout(()=>delete b.dataset.s,4000);return false;
+}
+
+/* ---------- Giriş ---------- */
+onAuthStateChanged(auth,u=>{
+  user=u;$('boot').hidden=true;$('login').hidden=!!u;$('panel').hidden=!u;
+  if(u){mode='lib';S=blank();curId=null;dirty=false;loadLib()}
+});
+$('bLogin').onclick=async()=>{
+  $('lm').textContent='Giriş yapılıyor…';
+  try{await signInWithEmailAndPassword(auth,$('em').value.trim(),$('pw').value);$('lm').textContent=''}
+  catch(e){$('lm').textContent='E-posta veya şifre hatalı.'}
+};
+$('pw').onkeydown=e=>{if(e.key==='Enter')$('bLogin').click()};
+$('bOut').onclick=()=>signOut(auth);
+
+/* ---------- Formlarım ---------- */
+async function loadLib(){
+  loading=true;render();
+  try{
+    const snap=await getDocs(query(collection(db,'forms'),where('owner','==',user.uid)));
+    LIB=snap.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
+    status('');
+  }catch(e){status('Formlar yüklenemedi ('+e.code+'). Firestore kurallarını kontrol et.')}
+  loading=false;render();
+}
+function libView(){
+  if(loading)return '<div class="empty">Formlar yükleniyor…</div>';
+  if(!LIB.length)return '<div class="empty">Henüz formun yok. “Yeni form” ile başla, bitince Kaydet’e bas.</div>';
+  return LIB.map((f,i)=>`<div class="card" data-j="${i}"><b>${esc(f.title)}</b>
+    <p class="sc">${(f.qs||[]).length} soru · ${f.shared?'Paylaşımda: linki olan herkes çözebilir':'Gizli: sadece sen görürsün'}</p>
+    ${f.shared?`<div class="share"><input type="text" readonly value="${esc(linkOf(f.id))}" aria-label="Paylaşım linki"><button data-l="copy">Linki kopyala</button></div>`:''}
+    <div class="acts" style="justify-content:flex-start">
+      <button data-l="edit">Düzenle</button>
+      <button data-l="share" class="pri">${f.shared?'Paylaşımı kapat':'Paylaş'}</button>
+      <button data-l="del">Sil</button>
+    </div></div>`).join('');
+}
+$('app').addEventListener('click',async e=>{
+  if(mode!=='lib')return;
+  const b=e.target.closest('[data-l]');if(!b)return;
+  const j=+b.closest('[data-j]').dataset.j,f=LIB[j],a=b.dataset.l;
+  if(a==='edit'){
+    if(!guard(b))return;
+    S=pick(JSON.parse(JSON.stringify(f)));curId=f.id;dirty=false;mode='edit';status('');render();scrollTo(0,0);
+  }else if(a==='share'){
+    try{
+      await updateDoc(doc(db,'forms',f.id),{shared:!f.shared});
+      f.shared=!f.shared;render();
+      status(f.shared?'Form paylaşıma açıldı. Linki kopyalayıp gönderebilirsin.':'Paylaşım kapatıldı. Link artık açılmaz.');
+    }catch(x){status('İşlem yapılamadı ('+x.code+').')}
+  }else if(a==='copy'){
+    const inp=b.parentNode.querySelector('input');inp.select();
+    try{await navigator.clipboard.writeText(inp.value);status('Link kopyalandı.')}catch(x){status('Link seçildi, Ctrl+C ile kopyalayabilirsin.')}
+  }else if(a==='del'){
+    if(!b.dataset.s){b.dataset.s=1;b.textContent='Emin misin? Tekrar tıkla';return}
+    try{
+      await deleteDoc(doc(db,'forms',f.id));
+      LIB.splice(j,1);if(curId===f.id){curId=null;dirty=true}
+      status('Form silindi.');render();
+    }catch(x){status('Silinemedi ('+x.code+').')}
+  }
+});
+
+/* ---------- Düzenleyici ---------- */
+function editView(){
+  let h=`<div class="card head"><input type="text" class="t" data-f="title" value="${esc(S.title)}" aria-label="Form başlığı">
+  <label class="lb">Form açıklaması</label><textarea rows="2" data-f="desc">${esc(S.desc)}</textarea>
+  <div class="row"><div><label class="lb">Doğru cevap mesajı</label><input type="text" data-f="okMsg" value="${esc(S.okMsg)}"></div>
+  <div><label class="lb">Yanlış cevap mesajı</label><input type="text" data-f="badMsg" value="${esc(S.badMsg)}"></div>
+  <div><label class="lb">Tema rengi</label><input type="color" data-f="accent" value="${esc(S.accent)}"></div></div></div>`;
+  if(!S.qs.length)h+='<div class="empty">Henüz soru yok. Aşağıdan ilk soruyu ekle.</div>';
+  S.qs.forEach((q,i)=>{
+    h+=`<div class="card" data-i="${i}"><label class="lb">Soru ${i+1}</label>
+    <textarea rows="2" data-k="text" placeholder="Soru veya problem metni (ör. Ahmet’in problemi var mı?)">${esc(q.text)}</textarea>
+    <div class="row"><div><label class="lb">1. buton yazısı</label><input type="text" data-k="yes" value="${esc(q.yes)}"></div>
+    <div><label class="lb">2. buton yazısı</label><input type="text" data-k="no" value="${esc(q.no)}"></div></div>
+    <label class="lb">Doğru cevap hangisi?</label>
+    <div class="seg"><button data-act="c" data-v="yes" class="${q.correct==='yes'?'on':''}">${esc(q.yes||'1. buton')}</button><button data-act="c" data-v="no" class="${q.correct==='no'?'on':''}">${esc(q.no||'2. buton')}</button></div>
+    <label class="lb">Cevaptan sonra altta gösterilecek bilgi (ör. hastalığın adı). Boş bırakırsan gösterilmez.</label>
+    <textarea rows="2" data-k="info">${esc(q.info)}</textarea>
+    <div class="acts"><button data-act="up" ${i?'':'disabled'}>Yukarı</button><button data-act="dn" ${i<S.qs.length-1?'':'disabled'}>Aşağı</button><button data-act="dup">Kopyala</button><button data-act="del">Sil</button></div></div>`;
+  });
+  return h+'<button class="pri" data-act="add" style="width:100%;padding:12px">Soru ekle</button>';
+}
+function changed(){if(!dirty){dirty=true;status('Kaydedilmemiş değişiklikler var.')}}
+$('app').addEventListener('input',e=>{
+  if(mode!=='edit')return;
+  const t=e.target,f=t.dataset.f,k=t.dataset.k;
+  if(f){S[f]=t.value;if(f==='accent')document.documentElement.style.setProperty('--ac',t.value)}
+  else if(k){
+    const c=t.closest('[data-i]');S.qs[+c.dataset.i][k]=t.value;
+    if(k==='yes'||k==='no'){const bs=c.querySelectorAll('.seg button');bs[k==='yes'?0:1].textContent=t.value||(k==='yes'?'1. buton':'2. buton')}
+  }else return;
+  changed();
+});
+$('app').addEventListener('click',e=>{
+  if(mode!=='edit')return;
+  const b=e.target.closest('[data-act]');if(!b||b.disabled)return;
+  const c=b.closest('[data-i]'),i=c?+c.dataset.i:-1,act=b.dataset.act,v=b.dataset.v;
+  if(act==='add')S.qs.push({id:uid8(),text:'',yes:'Var',no:'Yok',correct:'yes',info:''});
+  else if(act==='c')S.qs[i].correct=v;
+  else if(act==='del')S.qs.splice(i,1);
+  else if(act==='dup')S.qs.splice(i+1,0,Object.assign({},S.qs[i],{id:uid8()}));
+  else if(act==='up'&&i>0)[S.qs[i-1],S.qs[i]]=[S.qs[i],S.qs[i-1]];
+  else if(act==='dn'&&i<S.qs.length-1)[S.qs[i+1],S.qs[i]]=[S.qs[i],S.qs[i+1]];
+  else return;
+  changed();render();
+});
+
+/* ---------- Kaydet ---------- */
+$('bSv').onclick=async()=>{
+  if(!S.qs.length){status('Önce en az bir soru ekle.');return}
+  const ref=curId?doc(db,'forms',curId):doc(collection(db,'forms'));
+  const prev=LIB.find(f=>f.id===ref.id);
+  const data={...pick(S),owner:user.uid,shared:prev?!!prev.shared:false,updatedAt:Date.now()};
+  status('Kaydediliyor…');
+  try{
+    await setDoc(ref,data);
+    curId=ref.id;dirty=false;
+    if(prev)Object.assign(prev,data);else LIB.unshift({id:ref.id,...data});
+    status('Kaydedildi. Formlarım’da paylaşabilirsin.');
+  }catch(e){status('Kaydedilemedi ('+e.code+'). İnternet bağlantını ve Firestore kurallarını kontrol et.')}
+};
+
+/* ---------- Sekmeler ---------- */
+$('tL').onclick=()=>{mode='lib';render()};
+$('tE').onclick=()=>{mode='edit';render()};
+$('tP').onclick=()=>{mode='play';render()};
+$('bNw').onclick=()=>{if(!guard($('bNw')))return;S=blank();curId=null;dirty=false;mode='edit';status('');render()};
+
+function render(){
+  for(const [t,m] of [['tL','lib'],['tE','edit'],['tP','play']])$(t).classList.toggle('on',mode===m);
+  $('bSv').hidden=mode==='lib';
+  document.documentElement.style.setProperty('--ac',mode==='lib'?'#4f46e5':(S.accent||'#4f46e5'));
+  const app=$('app');app.onclick=null;
+  if(mode==='lib')app.innerHTML=libView();
+  else if(mode==='edit')app.innerHTML=editView();
+  else renderSolver(app,pick(S));
+}
+</script>
+</body>
+</html>

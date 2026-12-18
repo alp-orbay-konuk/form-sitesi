@@ -1,0 +1,17 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /forms/{formId} {
+      // Paylaşılan formu herkes açabilir; paylaşılmayanı sadece sahibi görür.
+      allow get: if resource.data.shared == true
+                 || (request.auth != null && resource.data.owner == request.auth.uid);
+      // Formlarım listesi: herkes sadece kendi formlarını listeler.
+      allow list: if request.auth != null && resource.data.owner == request.auth.uid;
+      // Oluşturma, düzenleme, silme: sadece formun sahibi.
+      allow create: if request.auth != null && request.resource.data.owner == request.auth.uid;
+      allow update: if request.auth != null && resource.data.owner == request.auth.uid
+                    && request.resource.data.owner == request.auth.uid;
+      allow delete: if request.auth != null && resource.data.owner == request.auth.uid;
+    }
+  }
+}

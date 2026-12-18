@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Form</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap"><div id="app"><div class="empty">Form yükleniyor…</div></div></div>
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getFirestore, doc, getDoc } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { firebaseConfig } from "./config.js";
+import { renderSolver } from "./solver.js";
+
+const app=document.getElementById('app');
+const msg=t=>{app.innerHTML='<div class="empty"></div>';app.firstChild.textContent=t};
+const id=new URLSearchParams(location.search).get('id');
+
+if(!id) msg('Form linki eksik. Sana gönderilen linkin tamamını kullan.');
+else{
+  try{
+    const db=getFirestore(initializeApp(firebaseConfig));
+    const snap=await getDoc(doc(db,'forms',id));
+    if(!snap.exists()) msg('Bu form bulunamadı veya paylaşıma kapalı.');
+    else{const f=snap.data();document.title=f.title||'Form';renderSolver(app,f)}
+  }catch(e){msg('Bu form bulunamadı veya paylaşıma kapalı.')}
+}
+</script>
+</body>
+</html>
